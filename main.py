@@ -27,6 +27,7 @@ ALIASES = {"eth": "ethereum", "bnb": "bsc", "arb": "arbitrum", "avax": "avalanch
 EVM_RE = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
 SOL_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])")
 DEAD = {"0x" + "0" * 40, "0x000000000000000000000000000000000000dead"}
+CHAIN_WORDS = set(EVM) | set(ALIASES) | {"solana"}
 DEEP_POOL = 1_000_000  # big established pools often have unlocked LP for normal reasons
 CACHE_SECONDS = 180
 
@@ -83,6 +84,18 @@ def num(v) -> float | None:
         return None
 
 
+def pool_usd(p: dict) -> float:
+    """Pool size in dollars. Fakes fill a pool with their own worthless coin to show billions,
+    so when there is almost no real money on the other side, count only that money."""
+    liq = p.get("liquidity") or {}
+    shown, quote = num(liq.get("usd")) or 0, num(liq.get("quote"))
+    price, native = num(p.get("priceUsd")), num(p.get("priceNative"))
+    if quote is None or not price or not native:
+        return shown
+    real = quote * price / native
+    return min(shown, 2 * real) if real < shown * 0.01 else shown
+
+
 def flag(d: dict, key: str) -> bool | None:
     return None if d.get(key) in (None, "") else str(d[key]) == "1"
 
@@ -132,8 +145,37 @@ class Scanner:
         same = (lambda a: a == address) if chain == "solana" else (lambda a: str(a).lower() == address.lower())
         return [p for p in data or [] if same((p.get("baseToken") or {}).get("address"))]
 
+    async def search(self, name: str) -> list[dict]:
+        """Finds tokens by name or ticker. Copies are common, so callers must show chain and address."""
+        words = re.findall(r"[^\s$]+", name.lower())
+        chain = next((ALIASES.get(w, w) for w in words if w in CHAIN_WORDS), None) if len(words) > 1 else None
+        if chain:
+            words = [w for w in words if w not in CHAIN_WORDS]
+        query = " ".join(words)[:40]
+        if len(query) < 2:
+            return []
+        data = await self._get("DexScreener", "https://api.dexscreener.com/latest/dex/search", q=query)
+        found: dict[tuple, dict] = {}
+        for p in (data or {}).get("pairs") or []:
+            base, ch = p.get("baseToken") or {}, p.get("chainId")
+            symbol, full = str(base.get("symbol") or ""), str(base.get("name") or "")
+            if (ch not in EVM and ch != "solana") or (chain and ch != chain) or query not in f"{symbol} {full}".lower():
+                continue
+            address = str(base.get("address") or "")
+            address = address if ch == "solana" else address.lower()
+            if find_token(address) is None:
+                continue
+            liq = pool_usd(p)
+            volume = num((p.get("volume") or {}).get("h24")) or 0
+            t = found.setdefault((ch, address), {"chain": ch, "address": address, "symbol": symbol, "liq": 0, "volume": 0,
+                                                 "exact": symbol.lower() == query or full.lower() == query})
+            t["liq"] += liq
+            t["volume"] += volume
+        # Fake pools show huge liquidity with no trading, so liquidity only counts as far as volume backs it
+        return sorted(found.values(), key=lambda t: (t["exact"], min(t["liq"], t["volume"] * 20)), reverse=True)[:5]
+
     async def liquidity(self, chain: str, address: str) -> float:
-        return sum(num((p.get("liquidity") or {}).get("usd")) or 0 for p in await self.pools(address, chain))
+        return sum(pool_usd(p) for p in await self.pools(address, chain))
 
     async def scan(self, address: str, chain: str | None = None) -> Report:
         key = (chain, address)
@@ -152,11 +194,11 @@ class Scanner:
             if not known:
                 raise ScanError("No trading pool found for that address. If it is brand new, "
                                 "add the chain, like: bsc 0x...")
-            chain = max(known, key=lambda p: num((p.get("liquidity") or {}).get("usd")) or 0)["chainId"]
+            chain = max(known, key=lambda p: pool_usd(p))["chainId"]
         pools = [p for p in pools if p.get("chainId") == chain]
         r = Report(chain, address)
         if pools:
-            usd = [num((p.get("liquidity") or {}).get("usd")) or 0 for p in pools]
+            usd = [pool_usd(p) for p in pools]
             top = pools[usd.index(max(usd))]
             r.liquidity, r.url = sum(usd), top.get("url")
             r.symbol = str((top.get("baseToken") or {}).get("symbol") or "?")
@@ -187,7 +229,9 @@ class Scanner:
             r.add("unknown", "Could not tell if liquidity is locked")
         elif r.lp_locked < 0.5:
             deep = (r.liquidity or 0) >= DEEP_POOL
-            r.add("info" if deep else "high" if r.lp_locked < 0.2 else "warn",
+            # RugCheck often reads 0% for old Solana pools of a type that has no LP tokens to lock
+            old = r.chain == "solana" and (r.age_days or 0) >= 180 and (r.liquidity or 0) >= 250_000
+            r.add("info" if deep else "warn" if old else "high" if r.lp_locked < 0.2 else "warn",
                   f"Only {r.lp_locked:.0%} of liquidity is locked or burned"
                   + (" (common for big established pools)" if deep else ", so it can be pulled"))
         elif r.lp_locked < 0.9:
@@ -417,10 +461,37 @@ log = logging.getLogger("rugbot")
 VERDICT = {"trap": "🔴 Likely trap", "high": "🔴 High risk", "unverified": "⚪ Could not fully verify",
            "caution": "🟡 Be careful", "clean": "🟢 No red flags found"}
 ICON = {"critical": "⛔", "high": "🔴", "warn": "🟡", "unknown": "⚪", "info": "ℹ️", "ok": "✅"}
-TERMS = (f"<b>Terms</b>\n{PRICE} Stars gets you {SCANS} scans and {MAX_WATCHES} liquidity alerts for 30 days. "
+TERMS = (f"<b>Terms</b>\n{PRICE} Stars gets you {SCANS} scans, {MAX_WATCHES} liquidity alerts and the full /rugged and /scammers lists for 30 days. "
          "<b>It renews every 30 days until you cancel</b> in Telegram: Settings, My Stars. Unused scans carry over while you stay subscribed.\n\nReports are automated and can be wrong. A clean report does not mean "
          "a token is safe, and alerts can arrive late or not at all. This is not financial advice. You are "
          "responsible for your own trades.\n\nPayment problem or refund: /paysupport")
+
+
+# Only well documented cases. People: criminal conviction only, with the court source. Checked 2 January 2027.
+RUGGED = (
+    "<b>Coins that burned their holders</b>\n\n"
+    "💀 <b>SQUID</b> (2021). About $3.4M. Fake Squid Game coin that holders could barely sell. The creators cashed out and vanished.\n\n"
+    "💀 <b>AnubisDAO, ANKH</b> (2021). About $60M. The pool was drained during the token sale. Suspected rug pull.\n\n"
+    "💀 <b>SafeMoon, SFM</b>. Insiders took millions from the liquidity pool they said was locked. The CEO is in the /scammers list.\n\n"
+    "💀 <b>Terra, LUNA and UST</b> (2022). About $40B. Not a classic rug, but its founder admitted fraud.\n\n"
+    "💀 <b>BitConnect, BCC</b> (2018). About $2.4B. A Ponzi scheme, according to US prosecutors.\n\n"
+    "💀 <b>OneCoin</b>. Over $4B. It never had a real blockchain.\n\n"
+    "<b>What they had in common</b>\n"
+    "• Promised returns or hype from a famous name\n• Hard to sell, or a pool the team could empty\n• Anonymous team, or a boss nobody could question\n\n"
+    "<i>Copies of these names still trade. Scan the address before you buy anything.</i>")
+DOJ = "https://www.justice.gov/usao-"
+SCAMMERS = (
+    "<b>Convicted of crypto fraud</b>\n\n"
+    f'⛔ <b>Do Kwon</b>, Terra/LUNA. Pleaded guilty. 15 years. <a href="{DOJ}sdny/pr/crypto-enabled-fraudster-sentenced-orchestrating-40-billion-fraud">Source</a>\n\n'
+    '⛔ <b>Sam Bankman-Fried</b>, FTX. Convicted by a jury. 25 years, upheld on appeal in June 2026. He denies fraud and has asked the Supreme Court to review it. '
+    '<a href="https://www.courthousenews.com/second-circuit-denies-sam-bankman-frieds-bid-to-overturn-ftx-crypto-fraud-conviction/">Source</a>\n\n'
+    f'⛔ <b>Karl Sebastian Greenwood</b>, OneCoin. Pleaded guilty. 20 years. <a href="{DOJ}sdny/pr/co-founder-multibillion-dollar-cryptocurrency-scheme-onecoin-sentenced-20-years-prison">Source</a>\n\n'
+    f'⛔ <b>Alex Mashinsky</b>, Celsius/CEL. Pleaded guilty. 12 years. <a href="{DOJ}sdny/pr/founder-celsius-sentenced-12-years-fraud-and-market-manipulation">Source</a>\n\n'
+    f'⛔ <b>Braden John Karony</b>, SafeMoon. Convicted by a jury. 8 years 4 months. <a href="{DOJ}edny/pr/ceo-digital-asset-company-safemoon-sentenced-100-months-prison-multi-million-dollar">Source</a>\n\n'
+    "<b>Never trust anyone who</b>\n"
+    "• Messages you first about an investment\n• Asks for your seed phrase or private key\n• Guarantees profit\n• Says you must pay a fee or tax to withdraw\n"
+    "• Claims to be support, or to recover lost crypto\n\n"
+    "<i>Checked 2 January 2027. Most scammers are anonymous, so not being listed means nothing. Scan every coin. Mistake? /paysupport</i>")
 
 
 def clean(text: str) -> str:
@@ -456,14 +527,41 @@ def upsell() -> Kb:
     return Kb(inline_keyboard=[[Btn(text=f"Get {SCANS} scans: {PRICE} Stars a month", callback_data="pro")]])
 
 
+async def search_name(m: Message, text: str):
+    hint = "Send a token name or contract address, like: <code>pepe</code> or <code>bsc 0x...</code>"
+    if not text.strip() or len(text) > 60:
+        await m.reply(hint)
+        return
+    try:
+        found = await scanner.search(text)
+    except ScanError as e:
+        await m.reply(html.escape(str(e)))
+        return
+    note = ""
+    if text.strip().lower().lstrip("$") in ("btc", "bitcoin"):
+        found = [{"chain": "ethereum", "address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", "symbol": "WBTC", "liq": None},
+                 {"chain": "base", "address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", "symbol": "cbBTC", "liq": None}]
+        note = "Real Bitcoin has no token address. Tokens simply called BTC are usually fakes. These are the two big wrapped versions.\n\n"
+    if not found:
+        await m.reply("I found no token with that name. " + hint)
+        return
+    lines = [f"{i}. <b>{clean(t['symbol'])}</b> on {t['chain']}{'' if t['liq'] is None else ', liquidity ' + usd(t['liq'])}\n<code>{t['address']}</code>" for i, t in enumerate(found, 1)]
+    rows = [[Btn(text=f"Scan {i}", callback_data=f"s:{t['chain']}:{t['address']}") for i, t in enumerate(found, 1)]]
+    await m.reply(note + "<b>Which one?</b> Scammers copy names, so check the address.\n\n" + "\n\n".join(lines)
+                  + "\n\n<i>Searching is free. Only the scan counts.</i>", reply_markup=Kb(inline_keyboard=rows))
+
+
 async def run_scan(m: Message, text: str):
     if not m.from_user:
         return
     token = find_token(text)
-    if not token:
-        await m.reply("Send a token contract address. Add the chain if you know it, like: <code>bsc 0x...</code>")
-        return
-    uid = m.from_user.id
+    if token:
+        await scan_token(m, token, m.from_user.id)
+    else:
+        await search_name(m, text)
+
+
+async def scan_token(m: Message, token: tuple[str | None, str], uid: int):
     kind = "owner" if uid == ADMIN else store.take(uid, FREE)
     if not kind:
         await m.reply(f"You are out of scans. You get {FREE} free ones again at midnight UTC.", reply_markup=upsell())
@@ -487,10 +585,11 @@ async def run_scan(m: Message, text: str):
 
 @dp.message(Command("start", "help"))
 async def start(m: Message):
-    await m.answer("<b>Paste a token address and I'll look for rug pull signs.</b>\n\nI check honeypots, hidden taxes, "
+    await m.answer("<b>Send a token name or address and I'll look for rug pull signs.</b>\n\nI check honeypots, hidden taxes, "
                    "owner powers, locked liquidity and whale wallets on Solana, Ethereum, BSC, Base, Arbitrum, Polygon, "
                    f"Optimism, Avalanche and Linea.\n\nYou get {FREE} free scans a day. /pro gives you {SCANS} a month "
-                   "and warns you when a pool starts draining. In groups, use /scan and the address.")
+                   "and warns you when a pool starts draining. In groups, use /scan and the name or address.\n\n"
+                   "/rugged: famous coins that burned people\n/scammers: convicted crypto fraudsters and warning signs")
 
 
 @dp.message(Command("scan"))
@@ -499,11 +598,38 @@ async def scan_cmd(m: Message, command: CommandObject):
     await run_scan(m, command.args or replied or "")
 
 
+@dp.callback_query(F.data.startswith("s:"))
+async def scan_btn(c: CallbackQuery):
+    await c.answer()
+    _, chain, address = c.data.split(":", 2)
+    if isinstance(c.message, Message):
+        await scan_token(c.message, (chain, address), c.from_user.id)
+
+
+async def members_only(m: Message, full: str, teaser: str):
+    if m.from_user and pro(m.from_user.id):
+        await m.answer(full)
+    else:
+        await m.answer(f"{teaser}\n\n🔒 The full list comes with the subscription, along with {SCANS} scans and liquidity alerts.", reply_markup=upsell())
+
+
+@dp.message(Command("rugged"))
+async def rugged(m: Message):
+    parts = RUGGED.split("\n\n")
+    await members_only(m, RUGGED, "\n\n".join(parts[:2]) + f"\n\n+ {RUGGED.count('💀') - 1} more, and what they had in common.")
+
+
+@dp.message(Command("scammers"))
+async def scammers(m: Message):  # the safety tips stay free
+    parts = SCAMMERS.split("\n\n")
+    await members_only(m, SCAMMERS, "\n\n".join(parts[:2]) + f"\n\n+ {SCAMMERS.count('⛔') - 1} more, with court sources.\n\n" + parts[-2])
+
+
 async def offer(m: Message, uid: int, bot: Bot):
     active = store.is_pro(uid)
     link = await bot.create_invoice_link(
         title=f"{SCANS} extra scans" if active else f"{SCANS} scans a month",
-        description=f"{SCANS} scans" + (" added to your subscription, one time." if active else f" and {MAX_WATCHES} liquidity alerts. Renews monthly."),
+        description=f"{SCANS} scans" + (" added to your subscription, one time." if active else f", {MAX_WATCHES} liquidity alerts, and the full rugged coin and scammer lists. Renews monthly."),
         payload="pack" if active else "sub", provider_token="", currency="XTR",
         prices=[LabeledPrice(label=f"{SCANS} scans", amount=PRICE)], subscription_period=None if active else MONTH)
     if active:
@@ -693,7 +819,7 @@ async def main():
     async with aiohttp.ClientSession() as session:
         scanner = Scanner(session)
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
-            ("scan", "Check a token"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
+            ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
             ("terms", "Terms"), ("paysupport", "Payment help"))])
         if os.getenv("RAILWAY_ENVIRONMENT_NAME") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
             try:
