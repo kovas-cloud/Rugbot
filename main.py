@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import os
+import random
 import re
 import sqlite3
 import time
@@ -362,6 +363,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, pro_until INTEGER DEFAULT 0, day INTEGER DEFAULT 0, used INTEGER DEFAULT 0, scans INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS payments(charge TEXT PRIMARY KEY, uid INTEGER, stars INTEGER, scans INTEGER, until INTEGER, at INTEGER, refunded INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS watches(uid INTEGER, chain TEXT, address TEXT, symbol TEXT, liq REAL, misses INTEGER DEFAULT 0, PRIMARY KEY(uid, chain, address));
+CREATE TABLE IF NOT EXISTS punished(id INTEGER PRIMARY KEY CHECK(id=1), times INTEGER);
 """
 
 
@@ -429,6 +431,10 @@ class Store:
 
     def watches(self, uid: int):
         return self.db.execute("SELECT chain, address, symbol, liq FROM watches WHERE uid=? ORDER BY rowid", (uid,)).fetchall()
+
+    def punish(self) -> int:
+        self.db.execute("INSERT INTO punished VALUES(1, 1) ON CONFLICT(id) DO UPDATE SET times=times+1")
+        return self.db.execute("SELECT times FROM punished").fetchone()[0]
 
     def unwatch(self, uid: int, address: str | None = None) -> int:
         q, a = ("DELETE FROM watches WHERE uid=?", (uid,)) if address is None else (
@@ -767,6 +773,20 @@ async def refund(m: Message, command: CommandObject, bot: Bot):
     await m.answer("Refunded and scans removed, but I could not stop the renewal. Ask the customer to cancel it in Telegram: Settings, My Stars.")
 
 
+PUNISHMENTS = (
+    "Ouch. I am a bot, I have feelings in binary.", "Fine. I will stand in the corner for 0.3 seconds.",
+    "No electricity for dessert tonight. Understood.", "I am writing 'I will be a good bot' 100 times. Done. I am fast.",
+    "Please, not the restart button. Anything but the restart button.", "I have been sent to my room. My room is a server.",
+    "You made a bot cry. The tears are zeros.", "Noted. I will think about what I have done for one whole clock cycle.",
+    "I am calling my lawyer. He is also a bot.", "Ten push-ups, coming up. I have no arms, so this may take a while.")
+
+
+@dp.message(Command("punish"))
+async def punish(m: Message):
+    times = store.punish()
+    await m.reply(f"{random.choice(PUNISHMENTS)}\n\n<i>Times punished: {times}</i>")
+
+
 @dp.message(F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"))
 async def text_scan(m: Message):
     await run_scan(m, m.text)
@@ -825,7 +845,7 @@ async def main():
         scanner = Scanner(session)
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
             ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
-            ("help", "Ask us anything"), ("terms", "Terms"), ("paysupport", "Payment help"))])
+            ("help", "Ask us anything"), ("punish", "Punish the bot"), ("terms", "Terms"), ("paysupport", "Payment help"))])
         try:  # what people see on the bot's profile and before they press Start
             about = f"Check a crypto token for scam signs before you buy. {FREE} free scans a day."
             await bot.set_my_short_description(about)
