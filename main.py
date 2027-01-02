@@ -6,8 +6,10 @@ import logging
 import os
 import random
 import re
+import secrets
 import sqlite3
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -374,6 +376,10 @@ class Store:
         self.db.executescript(SCHEMA)
         if "done" not in {c[1] for c in self.db.execute("PRAGMA table_info(users)")}:
             self.db.execute("ALTER TABLE users ADD COLUMN done INTEGER DEFAULT 0")  # finished scans, all time
+        if "ref" not in {c[1] for c in self.db.execute("PRAGMA table_info(users)")}:
+            # trial: when it ends. bonus: scans from invites. ref: who invited them, negative once that was rewarded
+            for col in ("trial INTEGER DEFAULT 0", "told INTEGER DEFAULT 0", "bonus INTEGER DEFAULT 0", "code TEXT DEFAULT ''", "ref INTEGER DEFAULT 0"):
+                self.db.execute(f"ALTER TABLE users ADD COLUMN {col}")
 
     def user(self, uid: int):
         self.db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
@@ -395,10 +401,13 @@ class Store:
             self.db.execute("UPDATE users SET day=?, used=? WHERE id=?", (today, used + 1, uid))
             return "free"
         n = self.db.execute("UPDATE users SET scans=scans-1 WHERE id=? AND scans>0 AND pro_until>?", (uid, time.time())).rowcount
-        return "paid" if n else None
+        if n:
+            return "paid"
+        return "bonus" if self.db.execute("UPDATE users SET bonus=bonus-1 WHERE id=? AND bonus>0", (uid,)).rowcount else None
 
     def give_back(self, uid: int, kind: str):
         self.db.execute("UPDATE users SET used=MAX(0, used-1) WHERE id=?" if kind == "free"
+                        else "UPDATE users SET bonus=bonus+1 WHERE id=?" if kind == "bonus"
                         else "UPDATE users SET scans=scans+1 WHERE id=?", (uid,))
 
     def paid(self, uid: int, charge: str, stars: int, scans: int, until: int = 0) -> bool:
@@ -432,6 +441,55 @@ class Store:
     def watches(self, uid: int):
         return self.db.execute("SELECT chain, address, symbol, liq FROM watches WHERE uid=? ORDER BY rowid", (uid,)).fetchall()
 
+    def on_trial(self, uid: int) -> bool:
+        return bool(self.db.execute("SELECT 1 FROM users WHERE id=? AND pro_until>? AND pro_until<=trial", (uid, time.time())).fetchone())
+
+    def can_try(self, uid: int) -> bool:
+        """One trial per person, and only for people who never had a plan."""
+        if self.is_pro(uid) or self.db.execute("SELECT 1 FROM payments WHERE uid=?", (uid,)).fetchone():
+            return False
+        return not self.db.execute("SELECT trial FROM users WHERE id=?", (uid,)).fetchone()[0]
+
+    def start_trial(self, uid: int) -> bool:
+        if not self.can_try(uid):
+            return False
+        end = int(time.time()) + TRIAL_DAYS * 86400
+        self.db.execute("UPDATE users SET trial=?, pro_until=?, scans=? WHERE id=?", (end, end, TRIAL_SCANS, uid))
+        return True
+
+    def trials_over(self) -> list[int]:
+        """People to tell that their trial ended. Each is returned once, and nobody who subscribed."""
+        now = time.time()
+        people = self.db.execute("SELECT id FROM users WHERE trial>0 AND trial<=? AND told=0 AND pro_until<=? AND banned=0", (now, now)).fetchall()
+        self.db.execute("UPDATE users SET told=1 WHERE trial>0 AND trial<=?", (now,))
+        return [u for u, in people]
+
+    def invite(self, uid: int) -> tuple[str, int, int]:
+        """Their invite code, how many friends counted, and the extra scans they have left."""
+        self.user(uid)
+        self.db.execute("UPDATE users SET code=? WHERE id=? AND code=''", (secrets.token_hex(5), uid))
+        code, bonus = self.db.execute("SELECT code, bonus FROM users WHERE id=?", (uid,)).fetchone()
+        return code, self.db.execute("SELECT COUNT(*) FROM users WHERE ref=?", (-uid,)).fetchone()[0], bonus
+
+    def invited(self, uid: int, code: str):
+        row = self.db.execute("SELECT id FROM users WHERE code=? AND id<>?", (code, uid)).fetchone() if code else None
+        if row:
+            self.db.execute("UPDATE users SET ref=? WHERE id=?", (row[0], uid))
+
+    def finished(self, uid: int) -> int | None:
+        """Counts a finished scan. Returns the inviter if this was a friend's first one and it earned a reward."""
+        self.db.execute("UPDATE users SET done=done+1 WHERE id=?", (uid,))
+        ref = self.db.execute("SELECT ref FROM users WHERE id=?", (uid,)).fetchone()
+        if not ref or ref[0] <= 0:
+            return None
+        friends = self.db.execute("SELECT COUNT(*) FROM users WHERE ref=?", (-ref[0],)).fetchone()[0]
+        if friends >= MAX_FRIENDS:
+            self.db.execute("UPDATE users SET ref=0 WHERE id=?", (uid,))
+            return None
+        self.db.execute("UPDATE users SET ref=-ref WHERE id=?", (uid,))
+        self.db.execute("UPDATE users SET bonus=bonus+? WHERE id=?", (INVITE_SCANS, ref[0]))
+        return ref[0]
+
     def punish(self) -> int:
         self.db.execute("INSERT INTO punished VALUES(1, 1) ON CONFLICT(id) DO UPDATE SET times=times+1")
         return self.db.execute("SELECT times FROM punished").fetchone()[0]
@@ -453,7 +511,9 @@ class Store:
         users = self.db.execute("SELECT COUNT(*), COALESCE(SUM(done),0), COALESCE(SUM(pro_until>?),0) FROM users WHERE id<>?", (now, ADMIN)).fetchone()
         paying = self.db.execute("SELECT COUNT(DISTINCT uid) FROM payments WHERE refunded=0 AND until>? AND uid<>?", (now, ADMIN)).fetchone()[0]
         stars = self.db.execute("SELECT COALESCE(SUM(stars),0), COUNT(*) FROM payments WHERE refunded=0").fetchone()
-        return users[0], users[1], paying, max(0, users[2] - paying), *stars
+        trials = self.db.execute("SELECT COUNT(*) FROM users WHERE pro_until>? AND pro_until<=trial AND id<>?", (now, ADMIN)).fetchone()[0]
+        friends = self.db.execute("SELECT COUNT(*) FROM users WHERE ref<0").fetchone()[0]
+        return users[0], users[1], paying, trials, max(0, users[2] - paying - trials), friends, *stars
 
 
 ADMIN = int(os.getenv("ADMIN_ID") or 0)
@@ -463,6 +523,8 @@ PRICE = int(os.getenv("SUB_PRICE_STARS") or 100)
 SCANS = int(os.getenv("SUB_SCANS") or 100)
 MONTH = 2592000  # 30 days, the only period Telegram allows
 MAX_WATCHES, POLL, DROP = 10, 120, 0.30
+TRIAL_DAYS, TRIAL_SCANS = 3, 20
+INVITE_SCANS, MAX_FRIENDS = 5, 10
 
 dp = Dispatcher()
 store: Store
@@ -472,9 +534,12 @@ VERDICT = {"trap": "🔴 Likely trap", "high": "🔴 High risk", "unverified": "
            "caution": "🟡 Be careful", "clean": "🟢 No red flags found"}
 ICON = {"critical": "⛔", "high": "🔴", "warn": "🟡", "unknown": "⚪", "info": "ℹ️", "ok": "✅"}
 TERMS = (f"<b>Terms</b>\n{PRICE} Stars gets you {SCANS} scans, {MAX_WATCHES} liquidity alerts and the full /rugged and /scammers lists for 30 days. "
-         "<b>It renews every 30 days until you cancel</b> in Telegram: Settings, My Stars. Unused scans carry over while you stay subscribed.\n\nReports are automated and can be wrong. A clean report does not mean "
+         "<b>It renews every 30 days until you cancel</b> in Telegram: Settings, My Stars. Unused scans carry over while you stay subscribed.\n\n"
+         f"<b>Free trial:</b> {TRIAL_DAYS} days with {TRIAL_SCANS} scans, once per person. It costs nothing, ends by itself and never charges you.\n\n"
+         f"<b>Invites:</b> {INVITE_SCANS} scans when a new person joins with your link and finishes a scan, for up to {MAX_FRIENDS} people.\n\n"
+         "Reports are automated and can be wrong. A clean report does not mean "
          "a token is safe, and alerts can arrive late or not at all. This is not financial advice. You are "
-         "responsible for your own trades.\n\nThe bot stores your Telegram ID, username, scan count, alerts and payments, to run your account. I can block people who abuse it.\n\nPayment problem or refund: /paysupport")
+         "responsible for your own trades.\n\nThe bot stores your Telegram ID, username, scan count, who invited you, alerts and payments, to run your account. I can block people who abuse it.\n\nPayment problem or refund: /paysupport")
 
 
 # Only well documented cases. People: criminal conviction only, with the court source. Checked 2 January 2027.
@@ -533,8 +598,12 @@ def pro(uid: int) -> bool:
     return uid == ADMIN or store.is_pro(uid)
 
 
-def upsell() -> Kb:
-    return Kb(inline_keyboard=[[Btn(text=f"Get {SCANS} scans: {PRICE} Stars a month", callback_data="pro")]])
+def try_row(uid: int) -> list:
+    return [[Btn(text=f"Try it free for {TRIAL_DAYS} days", callback_data="try")]] if uid != ADMIN and store.can_try(uid) else []
+
+
+def upsell(uid: int) -> Kb:
+    return Kb(inline_keyboard=[*try_row(uid), [Btn(text=f"Get {SCANS} scans: {PRICE} Stars a month", callback_data="pro")]])
 
 
 async def search_name(m: Message, text: str):
@@ -574,7 +643,7 @@ async def run_scan(m: Message, text: str):
 async def scan_token(m: Message, token: tuple[str | None, str], uid: int):
     kind = "owner" if uid == ADMIN else store.take(uid, FREE)
     if not kind:
-        await m.reply(f"You are out of scans. You get {FREE} free ones again at midnight UTC.", reply_markup=upsell())
+        await m.reply(f"You are out of scans. You get {FREE} free ones again at midnight UTC. Or send /invite to earn more.", reply_markup=upsell(uid))
         return
     status = None
     try:
@@ -584,7 +653,7 @@ async def scan_token(m: Message, token: tuple[str | None, str], uid: int):
         if r.url and r.url.startswith("https://dexscreener.com/"):
             rows.append([Btn(text="Open chart", url=r.url)])
         await status.edit_text(render(r), reply_markup=Kb(inline_keyboard=rows))
-        store.db.execute("UPDATE users SET done=done+1 WHERE id=?", (uid,))
+        friend_of = store.finished(uid)
     except Exception as e:
         if kind != "owner":
             store.give_back(uid, kind)  # failed scans are free
@@ -592,6 +661,12 @@ async def scan_token(m: Message, token: tuple[str | None, str], uid: int):
             log.exception("scan failed")
         if status:
             await status.edit_text(html.escape(str(e)) if isinstance(e, ScanError) else "Scan failed. It was not counted. Try again.")
+        return
+    if friend_of:
+        try:
+            await m.bot.send_message(friend_of, f"A friend joined with your link and did a scan. You got {INVITE_SCANS} extra scans. See /invite.")
+        except TelegramAPIError:
+            pass  # they keep the scans even if they blocked the bot
 
 
 @dp.message(Command("start"))
@@ -599,7 +674,7 @@ async def start(m: Message):
     await m.answer("<b>Send a token name or address and I'll look for rug pull signs.</b>\n\nI check honeypots, hidden taxes, "
                    "owner powers, locked liquidity and whale wallets on Solana, Ethereum, BSC, Base, Arbitrum, Polygon, "
                    f"Optimism, Avalanche and Linea.\n\nYou get {FREE} free scans a day. /pro gives you {SCANS} a month "
-                   "and warns you when a pool starts draining. In groups, use /scan and the name or address.\n\n"
+                   "and warns you when a pool starts draining. /trial lets you try that for {TRIAL_DAYS} days, free. /invite gives you extra scans for bringing friends. In groups, use /scan and the name or address.\n\n"
                    "/rugged: famous coins that burned people\n/scammers: convicted crypto fraudsters and warning signs")
 
 
@@ -621,7 +696,7 @@ async def members_only(m: Message, full: str, teaser: str):
     if m.from_user and pro(m.from_user.id):
         await m.answer(full)
     else:
-        await m.answer(f"{teaser}\n\n🔒 The full list comes with the subscription, along with {SCANS} scans and liquidity alerts.", reply_markup=upsell())
+        await m.answer(f"{teaser}\n\n🔒 The full list comes with the subscription, along with {SCANS} scans and liquidity alerts.", reply_markup=upsell(m.from_user.id if m.from_user else 0))
 
 
 @dp.message(Command("rugged"))
@@ -637,7 +712,8 @@ async def scammers(m: Message):  # the safety tips stay free
 
 
 async def offer(m: Message, uid: int, bot: Bot):
-    active = store.is_pro(uid)
+    trial = store.on_trial(uid)
+    active = store.is_pro(uid) and not trial
     link = await bot.create_invoice_link(
         title=f"{SCANS} extra scans" if active else f"{SCANS} scans a month",
         description=f"{SCANS} scans" + (" added to your subscription, one time." if active else f", {MAX_WATCHES} liquidity alerts, and the full rugged coin and scammer lists. Renews monthly."),
@@ -647,7 +723,8 @@ async def offer(m: Message, uid: int, bot: Bot):
         await m.answer(f"You are subscribed, with {store.balance(uid)} paid scans left. Need more before it renews?",
                        reply_markup=Kb(inline_keyboard=[[Btn(text=f"{SCANS} more for {PRICE} Stars", url=link)]]))
     else:
-        await m.answer(TERMS, reply_markup=Kb(inline_keyboard=[[Btn(text=f"I agree, subscribe for {PRICE} Stars a month", url=link)]]))
+        left = f"Your free trial is on, with {store.balance(uid)} scans left. You can subscribe now or later.\n\n" if trial else ""
+        await m.answer(left + TERMS, reply_markup=Kb(inline_keyboard=[*try_row(uid), [Btn(text=f"I agree, subscribe for {PRICE} Stars a month", url=link)]]))
 
 
 @dp.message(Command("pro"))
@@ -663,14 +740,52 @@ async def pro_btn(c: CallbackQuery, bot: Bot):
         await offer(c.message, c.from_user.id, bot)
 
 
+@dp.message(Command("trial"), F.chat.type == ChatType.PRIVATE)
+async def trial_cmd(m: Message):
+    uid = m.from_user.id
+    if store.on_trial(uid):
+        await m.answer(f"Your free trial is on, with {store.balance(uid)} scans left.")
+    elif uid == ADMIN or store.is_pro(uid):
+        await m.answer("You already have everything the trial gives.")
+    elif store.can_try(uid):
+        await m.answer(f"<b>Free trial</b>\n\n{TRIAL_DAYS} days with {TRIAL_SCANS} extra scans, {MAX_WATCHES} liquidity alerts and the full /rugged and /scammers lists.\n\n"
+                       "It costs nothing, ends by itself and never charges you. One per person.",
+                       reply_markup=Kb(inline_keyboard=[[Btn(text="Start my free trial", callback_data="try")]]))
+    else:
+        await m.answer("You already had a free trial or a plan.", reply_markup=upsell(uid))
+
+
+@dp.callback_query(F.data == "try")
+async def trial_btn(c: CallbackQuery, bot: Bot):
+    if not store.start_trial(c.from_user.id):
+        await c.answer("You already had a free trial or a plan.", show_alert=True)
+        return
+    await c.answer("Your free trial has started.")
+    try:
+        await bot.send_message(c.from_user.id, f"<b>Your free trial has started.</b>\n\nYou have {TRIAL_SCANS} extra scans for {TRIAL_DAYS} days. After a scan, tap the alert button "
+                               "and I'll warn you if that pool starts draining.\n\nYou will not be charged. I'll message you when it ends.")
+    except TelegramAPIError:
+        pass
+
+
+@dp.message(Command("invite"), F.chat.type == ChatType.PRIVATE)
+async def invite_cmd(m: Message, bot: Bot):
+    code, friends, bonus = store.invite(m.from_user.id)
+    link = f"https://t.me/{(await bot.me()).username}?start=i_{code}"
+    share = "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": "This bot checks crypto tokens for scam signs. You can also punish it."}, quote_via=urllib.parse.quote)
+    await m.answer(f"<b>Get {INVITE_SCANS} scans for every friend</b>\n\nSend them your link:\n{link}\n\nYou get the scans when someone who is new here joins with it and finishes a scan. "
+                   f"They do not run out at midnight.\n\nFriends: {friends} of {MAX_FRIENDS}\nExtra scans left: {bonus}",
+                   reply_markup=Kb(inline_keyboard=[[Btn(text="Share my link", url=share)]]))
+
+
 @dp.pre_checkout_query()
 async def checkout(q: PreCheckoutQuery):
     error = None
     if q.currency != "XTR" or q.total_amount != PRICE or q.invoice_payload not in ("sub", "pack"):
         error = "The price changed. Open /pro again."
-    elif q.invoice_payload == "sub" and store.is_pro(q.from_user.id):
+    elif q.invoice_payload == "sub" and store.is_pro(q.from_user.id) and not store.on_trial(q.from_user.id):
         error = "You are already subscribed. Send /pro to add scans."
-    elif q.invoice_payload == "pack" and not store.is_pro(q.from_user.id):
+    elif q.invoice_payload == "pack" and (not store.is_pro(q.from_user.id) or store.on_trial(q.from_user.id)):
         error = "Extra scans need an active subscription. Send /pro."
     await q.answer(ok=error is None, error_message=error)
 
@@ -742,8 +857,8 @@ async def unwatch(m: Message, command: CommandObject):
 
 @dp.message(Command("stats"), F.from_user.id == ADMIN)
 async def stats(m: Message):
-    users, done, paying, gifted, stars, sales = store.stats()
-    await m.answer(f"Users: {users} (without you)\nTheir scans: {done}\nPaying: {paying}\nGifted: {gifted}\nSales: {sales}\nStars earned: {stars}")
+    users, done, paying, trials, gifted, friends, stars, sales = store.stats()
+    await m.answer(f"Users: {users} (without you)\nTheir scans: {done}\nPaying: {paying}\nOn a free trial: {trials}\nGifted: {gifted}\nJoined by invite: {friends}\nSales: {sales}\nStars earned: {stars}")
 
 
 @dp.message(Command("refund"), F.from_user.id == ADMIN)
@@ -824,10 +939,20 @@ async def check_watches(bot: Bot):
         store.unwatch(uid, address) if now == 0 else store.set_watch(uid, chain, address, now, 0)
 
 
+async def end_trials(bot: Bot):
+    for uid in store.trials_over():
+        try:
+            await bot.send_message(uid, f"<b>Your free trial is over.</b> You were not charged.\n\nYou still get {FREE} free scans a day. To keep {SCANS} scans a month and your liquidity alerts, "
+                                   f"subscribe for {PRICE} Stars. It renews every 30 days until you cancel.", reply_markup=upsell(uid))
+        except TelegramAPIError:
+            log.warning("could not tell someone their trial ended")
+
+
 async def watcher(bot: Bot):
     while True:
         await asyncio.sleep(POLL)
         try:
+            await end_trials(bot)
             await check_watches(bot)
         except Exception:
             log.exception("watch loop error")
@@ -845,7 +970,7 @@ async def main():
         scanner = Scanner(session)
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
             ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
-            ("help", "Ask us anything"), ("punish", "Punish the bot"), ("terms", "Terms"), ("paysupport", "Payment help"))])
+            ("help", "Ask us anything"), ("trial", "Try everything free"), ("invite", "Free scans for friends"), ("punish", "Punish the bot"), ("terms", "Terms"), ("paysupport", "Payment help"))])
         try:  # what people see on the bot's profile and before they press Start
             about = f"Check a crypto token for scam signs before you buy. {FREE} free scans a day."
             await bot.set_my_short_description(about)
