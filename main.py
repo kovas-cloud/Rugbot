@@ -464,7 +464,7 @@ ICON = {"critical": "⛔", "high": "🔴", "warn": "🟡", "unknown": "⚪", "in
 TERMS = (f"<b>Terms</b>\n{PRICE} Stars gets you {SCANS} scans, {MAX_WATCHES} liquidity alerts and the full /rugged and /scammers lists for 30 days. "
          "<b>It renews every 30 days until you cancel</b> in Telegram: Settings, My Stars. Unused scans carry over while you stay subscribed.\n\nReports are automated and can be wrong. A clean report does not mean "
          "a token is safe, and alerts can arrive late or not at all. This is not financial advice. You are "
-         "responsible for your own trades.\n\nPayment problem or refund: /paysupport")
+         "responsible for your own trades.\n\nThe bot stores your Telegram ID, username, scan count, alerts and payments, to run your account. I can block people who abuse it.\n\nPayment problem or refund: /paysupport")
 
 
 # Only well documented cases. People: criminal conviction only, with the court source. Checked 2 January 2027.
@@ -821,6 +821,8 @@ async def main():
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
             ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
             ("terms", "Terms"), ("paysupport", "Payment help"))])
+        import owner  # ban, gift, broadcast and the other owner commands
+        await owner.setup(dp, bot, store)
         if os.getenv("RAILWAY_ENVIRONMENT_NAME") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
             try:
                 await bot.send_message(ADMIN, "⚠️ No storage volume is attached, so customers and payments are wiped on every update. Add a Volume in Railway before you charge anyone.")
