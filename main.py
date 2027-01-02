@@ -821,6 +821,12 @@ async def main():
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
             ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
             ("terms", "Terms"), ("paysupport", "Payment help"))])
+        try:  # what people see on the bot's profile and before they press Start
+            about = f"Check a crypto token for scam signs before you buy. {FREE} free scans a day."
+            await bot.set_my_short_description(about)
+            await bot.set_my_description(about + "\n\nSend a token name or address to begin. I can miss things, so a clean scan is not a promise that a token is safe.")
+        except TelegramAPIError:
+            log.warning("could not update the bot description")
         import owner  # ban, gift, broadcast and the other owner commands
         await owner.setup(dp, bot, store)
         if os.getenv("RAILWAY_ENVIRONMENT_NAME") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
