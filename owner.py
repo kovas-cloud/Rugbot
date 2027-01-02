@@ -34,7 +34,11 @@ class People:
         new = not self.db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone()
         self.store.user(uid)
         if new and (link := re.fullmatch(r"/start ([a-z0-9_-]{1,20})", text.strip().lower())):  # t.me/bot?start=web
-            self.db.execute("UPDATE users SET came=? WHERE id=?", (link[1], uid))
+            came = link[1]
+            if came.startswith("i_"):  # a friend's link from /invite
+                self.store.invited(uid, came[2:])
+                came = "invite"
+            self.db.execute("UPDATE users SET came=? WHERE id=?", (came, uid))
         self.db.execute("UPDATE users SET name=?, seen=? WHERE id=?", (name, int(time.time()), uid))
 
     def find(self, who: str) -> int | None:
@@ -200,7 +204,7 @@ async def users_cmd(m: Message):
     for uid, name, seen, banned, until, done, came in people.recent(20):
         ago = now - seen
         when = "a while ago" if not seen else "just now" if ago < 3600 else f"{ago / 3600:.0f}h ago" if ago < 172800 else f"{ago / 86400:.0f}d ago"
-        tag = " (you)" if uid == ADMIN else " BANNED" if banned else " subscriber" if people.paid_until(uid) > now else " gifted" if until > now else ""
+        tag = " (you)" if uid == ADMIN else " BANNED" if banned else " subscriber" if people.paid_until(uid) > now else " on trial" if people.store.on_trial(uid) else " gifted" if until > now else ""
         out.append(f"<code>{uid}</code> {html.escape(name or 'no username')}, {when}{tag}" + ("" if uid == ADMIN else f", scans: {done}") + (f", from {came}" if came else ""))
     await m.answer("\n".join(out) or "Nobody yet.")
 
