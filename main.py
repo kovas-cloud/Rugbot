@@ -22,6 +22,8 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,
                            LabeledPrice, LinkPreviewOptions, Message, PreCheckoutQuery)
 
+import stickers
+
 
 EVM = {"ethereum": "1", "bsc": "56", "polygon": "137", "arbitrum": "42161",
        "base": "8453", "avalanche": "43114", "optimism": "10", "linea": "59144"}
@@ -900,6 +902,7 @@ PUNISHMENTS = (
 async def punish(m: Message):
     times = store.punish()
     await m.reply(f"{random.choice(PUNISHMENTS)}\n\n<i>Times punished: {times}</i>")
+    await stickers.sorry(m)
 
 
 @dp.message(F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"))
@@ -970,7 +973,7 @@ async def main():
         scanner = Scanner(session)
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
             ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
-            ("help", "Ask us anything"), ("trial", "Try everything free"), ("invite", "Free scans for friends"), ("punish", "Punish the bot"), ("terms", "Terms"), ("paysupport", "Payment help"))])
+            ("help", "Ask us anything"), ("trial", "Try everything free"), ("invite", "Free scans for friends"), ("punish", "Punish the bot"), ("stickers", "Reaper stickers"), ("terms", "Terms"), ("paysupport", "Payment help"))])
         try:  # what people see on the bot's profile and before they press Start
             about = f"Check a crypto token for scam signs before you buy. {FREE} free scans a day."
             await bot.set_my_short_description(about)
@@ -984,11 +987,14 @@ async def main():
                 await bot.send_message(ADMIN, "⚠️ No storage volume is attached, so customers and payments are wiped on every update. Add a Volume in Railway before you charge anyone.")
             except TelegramAPIError:
                 log.warning("Press Start in your own bot so it can message you.")
+        dp.include_router(stickers.setup(ADMIN))
         task = asyncio.create_task(watcher(bot))
+        drawing = asyncio.create_task(stickers.ready(bot, ADMIN))
         try:
             await dp.start_polling(bot)
         finally:
             task.cancel()
+            drawing.cancel()
 
 
 if __name__ == "__main__":
