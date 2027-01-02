@@ -9,7 +9,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardButton as Btn,
+from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, ForceReply, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup as Kb, Message, PreCheckoutQuery)
 
 ADMIN = int(os.getenv("ADMIN_ID") or 0)
@@ -25,12 +25,16 @@ class People:
     def __init__(self, store):
         self.store, self.db = store, store.db
         have = {c[1] for c in self.db.execute("PRAGMA table_info(users)")}
-        for col in ("name TEXT DEFAULT ''", "seen INTEGER DEFAULT 0", "banned INTEGER DEFAULT 0", "quiet INTEGER DEFAULT 0"):
+        for col in ("name TEXT DEFAULT ''", "seen INTEGER DEFAULT 0", "banned INTEGER DEFAULT 0", "quiet INTEGER DEFAULT 0", "came TEXT DEFAULT ''"):
             if col.split()[0] not in have:
                 self.db.execute(f"ALTER TABLE users ADD COLUMN {col}")
+        self.db.execute("CREATE TABLE IF NOT EXISTS questions(msg INTEGER PRIMARY KEY, uid INTEGER, at INTEGER)")  # which question is whose, not the text
 
-    def saw(self, uid: int, name: str):
+    def saw(self, uid: int, name: str, text: str = ""):
+        new = not self.db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone()
         self.store.user(uid)
+        if new and (link := re.fullmatch(r"/start ([a-z0-9_-]{1,20})", text.strip().lower())):  # t.me/bot?start=web
+            self.db.execute("UPDATE users SET came=? WHERE id=?", (link[1], uid))
         self.db.execute("UPDATE users SET name=?, seen=? WHERE id=?", (name, int(time.time()), uid))
 
     def find(self, who: str) -> int | None:
@@ -64,7 +68,7 @@ class People:
         self.db.execute("UPDATE users SET pro_until=? WHERE id=?", (self.paid_until(uid), uid))
 
     def recent(self, n: int):
-        return self.db.execute("SELECT id, name, seen, banned, pro_until FROM users ORDER BY seen DESC LIMIT ?", (n,)).fetchall()
+        return self.db.execute("SELECT id, name, seen, banned, pro_until, done, came FROM users ORDER BY seen DESC LIMIT ?", (n,)).fetchall()
 
     def quiet(self, uid: int, on: bool):
         self.store.user(uid)
@@ -84,13 +88,64 @@ async def gate(handler, m: Message, data):
         return await handler(m, data)
     private = m.chat.type == ChatType.PRIVATE
     if private or text.startswith("/"):
-        people.saw(u.id, f"@{u.username}" if u.username else "")
+        people.saw(u.id, f"@{u.username}" if u.username else "", text)
     if (u.id != ADMIN and people.is_banned(u.id) and not m.successful_payment and not m.refunded_payment
             and not text.startswith(("/paysupport", "/terms"))):
         if private:
             await m.answer(f"You are banned from this bot. If you think that is a mistake, message {html.escape(SUPPORT)}.")
         return
+    asked = m.reply_to_message
+    if private and m.text and not text.startswith("/") and asked and asked.from_user and asked.from_user.id == data["bot"].id:
+        if u.id == ADMIN:
+            row = people.db.execute("SELECT uid FROM questions WHERE msg=?", (asked.message_id,)).fetchone()
+            if row:
+                await answer_question(m, row[0], data["bot"])
+                return
+        elif (asked.text or "").startswith((ASK, ANSWER)):
+            await ask_owner(m, text, data["bot"])
+            return
     return await handler(m, data)
+
+
+ASK, ANSWER, MAX_ASKS = "Write your question", "Answer from support", 5
+
+
+@router.message(Command("help"), F.chat.type == ChatType.PRIVATE)
+async def help_cmd(m: Message, command: CommandObject, bot: Bot):
+    if command.args:
+        await ask_owner(m, command.args, bot)
+        return
+    await m.answer(f"{ASK} as a reply to this message, and a real person will answer you right here.\n\n"
+                   "Never send anyone your recovery phrase, private key or password. We will never ask for it.\n\n"
+                   "To scan a token, just send its name or address. /start explains the bot.",
+                   reply_markup=ForceReply(input_field_placeholder="Your question"))
+
+
+@router.message(Command("help"))
+async def help_group(m: Message):
+    await m.reply("Open a private chat with me and send /help there.")
+
+
+async def ask_owner(m: Message, text: str, bot: Bot):
+    uid, now = m.from_user.id, int(time.time())
+    if people.db.execute("SELECT COUNT(*) FROM questions WHERE uid=? AND at>?", (uid, now - 86400)).fetchone()[0] >= MAX_ASKS:
+        await m.answer("That's a lot of questions for one day. Please wait for an answer first.")
+        return
+    try:
+        note = await bot.send_message(ADMIN, f"<b>Question from {html.escape(people.label(uid))}</b> (<code>{uid}</code>)\n\n{html.escape(text[:3000])}\n\n<i>Reply to this message to answer.</i>")
+    except TelegramAPIError:
+        await m.answer(f"That didn't go through. Please message {html.escape(SUPPORT)}.")
+        return
+    people.db.execute("INSERT OR REPLACE INTO questions VALUES(?,?,?)", (note.message_id, uid, now))
+    await m.answer("Sent. You'll get the answer here in this chat.")
+
+
+async def answer_question(m: Message, uid: int, bot: Bot):
+    try:
+        await bot.send_message(uid, f"<b>{ANSWER}</b>\n\n{html.escape(m.text[:3000])}\n\n<i>Reply to this message to write back.</i>")
+        await m.answer("Answer sent.")
+    except TelegramAPIError:
+        await m.answer("I could not reach them. They may have blocked the bot.")
 
 
 async def gate_buttons(handler, c: CallbackQuery, data):
@@ -117,6 +172,8 @@ ADMIN_HELP = """<b>Owner commands</b>
 /stats: users, sales and Stars
 /refund: give Stars back, with the receipt ID
 
+When someone uses /help, their question lands here. Reply to it to answer.
+
 For a person, use their @username or ID, or reply to their message in a group. Nobody else can use these."""
 
 
@@ -140,11 +197,11 @@ async def admin_help(m: Message):
 @router.message(Command("users"), IS_OWNER, F.chat.type == ChatType.PRIVATE)
 async def users_cmd(m: Message):
     now, out = time.time(), []
-    for uid, name, seen, banned, until in people.recent(20):
+    for uid, name, seen, banned, until, done, came in people.recent(20):
         ago = now - seen
         when = "a while ago" if not seen else "just now" if ago < 3600 else f"{ago / 3600:.0f}h ago" if ago < 172800 else f"{ago / 86400:.0f}d ago"
         tag = " (you)" if uid == ADMIN else " BANNED" if banned else " subscriber" if people.paid_until(uid) > now else " gifted" if until > now else ""
-        out.append(f"<code>{uid}</code> {html.escape(name or 'no username')}, {when}{tag}")
+        out.append(f"<code>{uid}</code> {html.escape(name or 'no username')}, {when}{tag}" + ("" if uid == ADMIN else f", scans: {done}") + (f", from {came}" if came else ""))
     await m.answer("\n".join(out) or "Nobody yet.")
 
 
@@ -194,13 +251,31 @@ async def gift_cmd(m: Message, command: CommandObject, bot: Bot):
         await m.answer("Days must be a number from 1 to 365, like: <code>/gift @name 30</code>")
         return
     days = int(rest[0]) if rest else 30
+    gifts[m.message_id] = uid, days
+    await m.answer(f"Give {html.escape(people.label(uid))} (<code>{uid}</code>) a free plan for {days} days, with {SCANS} scans?", reply_markup=Kb(inline_keyboard=[[
+        Btn(text="Yes, give it", callback_data=f"gf:{m.message_id}"), Btn(text="Cancel", callback_data="gf:0")]]))
+
+
+gifts: dict[int, tuple[int, int]] = {}
+
+
+@router.callback_query(F.data.startswith("gf:"), IS_OWNER)
+async def gift_btn(c: CallbackQuery, bot: Bot):
+    todo = gifts.pop(int(c.data[3:]), None)  # pop, so a double tap cannot give twice
+    await c.answer()
+    if not todo:
+        if isinstance(c.message, Message):
+            await c.message.edit_text("Cancelled." if c.data == "gf:0" else "Already done or expired. Send /gift again.")
+        return
+    uid, days = todo
     people.gift(uid, int(time.time()) + days * 86400, SCANS)
     try:
         await bot.send_message(uid, f"You got a free subscription for {days} days: {SCANS} scans, liquidity alerts and the full /rugged and /scammers lists. Nothing to pay, and it does not renew.")
         told = "I told them."
     except TelegramAPIError:
         told = "I could not message them, so tell them yourself."
-    await m.answer(f"Gave {html.escape(people.label(uid))} (<code>{uid}</code>) {days} days and {SCANS} scans. {told}")
+    if isinstance(c.message, Message):
+        await c.message.edit_text(f"Gave {html.escape(people.label(uid))} (<code>{uid}</code>) {days} days and {SCANS} scans. {told}")
 
 
 @router.message(Command("ungift"), IS_OWNER)

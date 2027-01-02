@@ -236,7 +236,7 @@ class Scanner:
                   + (" (common for big established pools)" if deep else ", so it can be pulled"))
         elif r.lp_locked < 0.9:
             r.add("warn", f"{1 - r.lp_locked:.0%} of liquidity is not locked")
-        else:
+        elif r.liquidity is None or r.liquidity >= 100:  # locking an empty pool is not good news
             r.add("ok", f"{r.lp_locked:.0%} of liquidity is locked or burned")
 
     async def _evm(self, r: Report):
@@ -370,6 +370,8 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        if "done" not in {c[1] for c in self.db.execute("PRAGMA table_info(users)")}:
+            self.db.execute("ALTER TABLE users ADD COLUMN done INTEGER DEFAULT 0")  # finished scans, all time
 
     def user(self, uid: int):
         self.db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
@@ -441,9 +443,11 @@ class Store:
         self.db.execute("UPDATE watches SET liq=?, misses=? WHERE uid=? AND chain=? AND address=?", (liq, misses, uid, chain, address))
 
     def stats(self):
-        users = self.db.execute("SELECT COUNT(*), COALESCE(SUM(pro_until>?),0) FROM users", (time.time(),)).fetchone()
+        now = time.time()
+        users = self.db.execute("SELECT COUNT(*), COALESCE(SUM(done),0), COALESCE(SUM(pro_until>?),0) FROM users WHERE id<>?", (now, ADMIN)).fetchone()
+        paying = self.db.execute("SELECT COUNT(DISTINCT uid) FROM payments WHERE refunded=0 AND until>? AND uid<>?", (now, ADMIN)).fetchone()[0]
         stars = self.db.execute("SELECT COALESCE(SUM(stars),0), COUNT(*) FROM payments WHERE refunded=0").fetchone()
-        return (*users, *stars)
+        return users[0], users[1], paying, max(0, users[2] - paying), *stars
 
 
 ADMIN = int(os.getenv("ADMIN_ID") or 0)
@@ -574,6 +578,7 @@ async def scan_token(m: Message, token: tuple[str | None, str], uid: int):
         if r.url and r.url.startswith("https://dexscreener.com/"):
             rows.append([Btn(text="Open chart", url=r.url)])
         await status.edit_text(render(r), reply_markup=Kb(inline_keyboard=rows))
+        store.db.execute("UPDATE users SET done=done+1 WHERE id=?", (uid,))
     except Exception as e:
         if kind != "owner":
             store.give_back(uid, kind)  # failed scans are free
@@ -583,7 +588,7 @@ async def scan_token(m: Message, token: tuple[str | None, str], uid: int):
             await status.edit_text(html.escape(str(e)) if isinstance(e, ScanError) else "Scan failed. It was not counted. Try again.")
 
 
-@dp.message(Command("start", "help"))
+@dp.message(Command("start"))
 async def start(m: Message):
     await m.answer("<b>Send a token name or address and I'll look for rug pull signs.</b>\n\nI check honeypots, hidden taxes, "
                    "owner powers, locked liquidity and whale wallets on Solana, Ethereum, BSC, Base, Arbitrum, Polygon, "
@@ -731,8 +736,8 @@ async def unwatch(m: Message, command: CommandObject):
 
 @dp.message(Command("stats"), F.from_user.id == ADMIN)
 async def stats(m: Message):
-    users, pros, stars, sales = store.stats()
-    await m.answer(f"Users: {users}\nSubscribers: {pros}\nSales: {sales}\nStars earned: {stars}")
+    users, done, paying, gifted, stars, sales = store.stats()
+    await m.answer(f"Users: {users} (without you)\nTheir scans: {done}\nPaying: {paying}\nGifted: {gifted}\nSales: {sales}\nStars earned: {stars}")
 
 
 @dp.message(Command("refund"), F.from_user.id == ADMIN)
@@ -820,7 +825,7 @@ async def main():
         scanner = Scanner(session)
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
             ("scan", "Check a token"), ("rugged", "Coins that burned people"), ("scammers", "Who not to trust"), ("watches", "Your liquidity alerts"), ("pro", "More scans and alerts"),
-            ("terms", "Terms"), ("paysupport", "Payment help"))])
+            ("help", "Ask us anything"), ("terms", "Terms"), ("paysupport", "Payment help"))])
         try:  # what people see on the bot's profile and before they press Start
             about = f"Check a crypto token for scam signs before you buy. {FREE} free scans a day."
             await bot.set_my_short_description(about)
