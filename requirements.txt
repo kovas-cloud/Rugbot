@@ -1,2 +1,3 @@
 aiogram>=3.34,<4
 aiohttp
+resvg-py==0.6.0
